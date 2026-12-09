@@ -1,0 +1,96 @@
+name: Seal build spring-web
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task + selector to run instead of the full spring-web suite (e.g. ':spring-web:test --tests FooTests')"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: Build and test spring-web (JDK 8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Write test-reporting init script
+        run: |
+          cat > "$RUNNER_TEMP/test-report.gradle" <<'EOF'
+          allprojects {
+            tasks.withType(Test) { t ->
+              t.testLogging {
+                events "failed"
+                exceptionFormat "full"
+              }
+              def skippedTests = []
+              // Gradle 5.6 does not expose the JUnit skip reason, so read the
+              // condition gating the skipped method straight from its source:
+              // its @Disabled/@Enabled* annotation (+ comment) or the assume*() call.
+              def skipReason = { String className, String testName ->
+                def method = testName.contains('(') ? testName.substring(0, testName.indexOf('(')) : testName
+                def rel = className.replaceAll('\\$.*', '').replace('.', '/')
+                def src = ['java', 'kotlin'].collect { t.project.file("src/test/${it}/${rel}.${it == 'java' ? 'java' : 'kt'}") }.find { it.exists() }
+                if (src == null) return 'source not found'
+                def lines = src.readLines()
+                def idx = lines.findIndexOf { it =~ /\b(void|fun)\s+`?${java.util.regex.Pattern.quote(method)}\b/ }
+                if (idx < 0) return 'method not found in source'
+                def found = []
+                for (int i = idx - 1; i >= 0 && i >= idx - 8; i--) {
+                  def l = lines[i].trim()
+                  if (!(l.startsWith('@') || l.startsWith('//'))) break
+                  if (l =~ /@(Disabled|Enabled)|\/\//) found.add(0, l)
+                }
+                for (int i = idx + 1; i < lines.size() && i <= idx + 12; i++) {
+                  if (lines[i].contains('assume')) {
+                    def stmt = lines[i].trim()
+                    int j = i
+                    while (!stmt.endsWith(';') && j < lines.size() - 1 && j < i + 4) { j++; stmt += ' ' + lines[j].trim() }
+                    found << stmt
+                  }
+                }
+                def r = found ? found.join(' ') : 'no method-level condition found'
+                if (r.contains('EnabledForTestGroups')) r += ' [test group not enabled: upstream default build sets no -PtestGroups]'
+                if (r.contains('@Disabled')) r += ' [test disabled by the upstream authors in this release source, not by this build]'
+                if (r.contains('assume')) r +=' [JUnit assumption aborted this parameterized case]'
+                return r
+              }
+              t.afterTest { desc, result ->
+                if (result.resultType == TestResult.ResultType.SKIPPED) {
+                  skippedTests << "${desc.className}.${desc.name} -- reason: ${skipReason(desc.className, desc.name)}"
+                }
+              }
+              t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                  println "SKIPPED TESTS (${t.path}): ${skippedTests.size()}"
+                  skippedTests.each { println "  SKIPPED ${it}" }
+                  println "TEST SUMMARY ${t.path}: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped -> ${result.resultType}"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Build jar and run spring-web tests
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-daemon --no-build-cache -I "$RUNNER_TEMP/test-report.gradle" :spring-web:jar ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-daemon --no-build-cache -I "$RUNNER_TEMP/test-report.gradle" :spring-web:jar :spring-web:test
+          fi
+
+      - name: Upload spring-web jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-web-jar
+          path: spring-web/build/libs/spring-web-*.RELEASE.jar
+          if-no-files-found: error
